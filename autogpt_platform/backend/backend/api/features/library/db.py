@@ -3864,48 +3864,53 @@ async def move_folder(
                 "Folders must have the same organization and team"
             )
 
-    # Validate no circular reference
-    if target_parent_id:
-        if await _is_descendant_of(
-            target_parent_id,
-            folder_id,
-            user_id,
-            organization_id,
-            team_id_restriction,
-        ):
-            raise FolderValidationError("Cannot move folder into its own descendant")
-
-        # The deepest folder of the moved subtree must stay within the limit
-        depths = await _get_folder_depths(user_id)
-        subtree_height = await _subtree_height(folder_id, user_id)
-        if depths.get(target_parent_id, 0) + subtree_height > MAX_FOLDER_DEPTH:
-            _log_limit_hit(
+    async with transaction() as tx:
+        # Validate no circular reference
+        if target_parent_id:
+            await _lock_folder_moves(tx, user_id)
+            if await _is_descendant_of(
+                tx,
+                target_parent_id,
+                folder_id,
                 user_id,
-                "folder_depth",
-                depths.get(target_parent_id, 0) + subtree_height,
-                MAX_FOLDER_DEPTH,
-            )
-            raise FolderValidationError(
-                f"Folders cannot be nested more than {MAX_FOLDER_DEPTH} levels deep"
-            )
+                organization_id,
+                team_id_restriction,
+            ):
+                raise FolderValidationError(
+                    "Cannot move folder into its own descendant"
+                )
 
-    try:
-        updated = await prisma.models.LibraryFolder.prisma().update_many(
-            where={
-                "id": folder_id,
-                "userId": user_id,
-                "organizationId": organization_id,
-                "teamId": team_id_restriction,
-                "isDeleted": False,
-            },
-            data={
-                "parentId": target_parent_id,
-            },
-        )
-    except prisma.errors.UniqueViolationError:
-        raise FolderAlreadyExistsError(
-            "A folder with this name already exists in this location"
-        )
+            # The deepest folder of the moved subtree must stay within the limit
+            depths = await _get_folder_depths(user_id, tx)
+            subtree_height = await _subtree_height(tx, folder_id, user_id)
+            if depths.get(target_parent_id, 0) + subtree_height > MAX_FOLDER_DEPTH:
+                _log_limit_hit(
+                    user_id,
+                    "folder_depth",
+                    depths.get(target_parent_id, 0) + subtree_height,
+                    MAX_FOLDER_DEPTH,
+                )
+                raise FolderValidationError(
+                    f"Folders cannot be nested more than {MAX_FOLDER_DEPTH} levels deep"
+                )
+
+        try:
+            updated = await prisma.models.LibraryFolder.prisma(tx).update_many(
+                where={
+                    "id": folder_id,
+                    "userId": user_id,
+                    "organizationId": organization_id,
+                    "teamId": team_id_restriction,
+                    "isDeleted": False,
+                },
+                data={
+                    "parentId": target_parent_id,
+                },
+            )
+        except prisma.errors.UniqueViolationError:
+            raise FolderAlreadyExistsError(
+                "A folder with this name already exists in this location"
+            )
 
     if updated != 1:
         raise NotFoundError(f"Folder #{folder_id} not found")
@@ -3914,6 +3919,17 @@ async def move_folder(
         user_id,
         organization_id,
         team_id_restriction,
+    )
+
+
+async def _lock_folder_moves(tx: prisma.Prisma, user_id: str) -> None:
+    """Serialize a user's folder moves until the transaction ends: two that
+    check the tree at once would each pass, then nest the folders in each other."""
+    # execute_raw, not query_raw: pg_advisory_xact_lock returns void,
+    # which Prisma cannot deserialize as a result column.
+    await tx.execute_raw(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+        f"library-folder-moves:{user_id}",
     )
 
 
@@ -3942,9 +3958,11 @@ def _log_limit_hit(user_id: str, limit: str, measured: int, cap: int) -> None:
     )
 
 
-async def _get_folder_depths(user_id: str) -> dict[str, int]:
+async def _get_folder_depths(
+    user_id: str, tx: prisma.Prisma | None = None
+) -> dict[str, int]:
     """Map each of the user's folders to its nesting depth (1 for a root folder)."""
-    all_folders = await prisma.models.LibraryFolder.prisma().find_many(
+    all_folders = await prisma.models.LibraryFolder.prisma(tx).find_many(
         where={"userId": user_id, "isDeleted": False},
     )
     return _folder_depths({f.id: f.parentId for f in all_folders})
@@ -3980,6 +3998,7 @@ def _folder_depths(parent_map: dict[str, str | None]) -> dict[str, int]:
 
 
 async def _is_descendant_of(
+    tx: prisma.Prisma,
     folder_id: str,
     potential_ancestor_id: str,
     user_id: str,
@@ -4008,7 +4027,7 @@ async def _is_descendant_of(
         where["organizationId"] = organization_id
     if team_id_restriction is not None:
         where["teamId"] = team_id_restriction
-    all_folders = await prisma.models.LibraryFolder.prisma().find_many(where=where)
+    all_folders = await prisma.models.LibraryFolder.prisma(tx).find_many(where=where)
     parent_map = {f.id: f.parentId for f in all_folders}
 
     visited: set[str] = set()
@@ -4111,14 +4130,14 @@ async def delete_folder(
                 )
 
 
-async def _subtree_height(folder_id: str, user_id: str) -> int:
+async def _subtree_height(tx: prisma.Prisma, folder_id: str, user_id: str) -> int:
     """How many levels the subtree rooted at ``folder_id`` occupies, itself included.
 
     Walked level by level rather than read off ``_folder_depths``, which numbers a
     loop's folders in walk order: inside one, a folder's own number can exceed its
     descendants' and the difference then understates the subtree by any amount.
     """
-    all_folders = await prisma.models.LibraryFolder.prisma().find_many(
+    all_folders = await prisma.models.LibraryFolder.prisma(tx).find_many(
         where={"userId": user_id, "isDeleted": False},
     )
 

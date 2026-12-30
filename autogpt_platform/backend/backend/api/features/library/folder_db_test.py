@@ -9,6 +9,7 @@ back deeper than that, whatever the table holds. A user has at most
 ``MAX_FOLDERS_PER_USER`` live folders.
 """
 
+import asyncio
 import logging
 import uuid
 
@@ -22,6 +23,7 @@ from backend.api.features.library.exceptions import (
     FolderValidationError,
 )
 from backend.api.features.orgs.db import create_org
+from backend.data.checked_writes_test_support import row_held
 from backend.data.tenancy import tenancy_for_new_row
 from backend.data.user import get_or_create_user
 from backend.util.test import SpinTestServer
@@ -218,6 +220,31 @@ async def test_folders_cannot_be_moved_deeper_than_the_cap(
         child.id, user_id, target_parent_id=chain[-1], **await _mine(user_id)
     )
     assert moved.parent_id == chain[-1]
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_two_folders_moved_into_each_other_at_once_store_no_loop(
+    server: SpinTestServer,
+):
+    user_id = await _user()
+    mine = await _mine(user_id)
+    a = await db.create_folder(user_id, "Monday")
+    b = await db.create_folder(user_id, "Tuesday")
+
+    # Neither move can write while the row is held, so the two overlap.
+    async with row_held("LibraryFolder", a.id) as held:
+        moves = asyncio.gather(
+            db.move_folder(a.id, user_id, target_parent_id=b.id, **mine),
+            db.move_folder(b.id, user_id, target_parent_id=a.id, **mine),
+            return_exceptions=True,
+        )
+        await held.let_go(waiters=2)
+        results = await moves
+
+    refused = [r for r in results if isinstance(r, BaseException)]
+    assert [type(r) for r in refused] == [FolderValidationError]
+    parents = [(await db.get_folder(f.id, user_id, **mine)).parent_id for f in (a, b)]
+    assert parents in ([b.id, None], [None, a.id])
 
 
 @pytest.mark.asyncio(loop_scope="session")

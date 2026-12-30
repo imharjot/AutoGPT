@@ -1,7 +1,7 @@
 """A folder write is held to the rules of the request model that describes it,
 whichever caller makes it, so a field that model declares is checked here too."""
 
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import prisma.models
@@ -126,7 +126,13 @@ def _queries(write: Exception, ownership: Exception | None = None):
         count=AsyncMock(return_value=0),
     )
     folder = MagicMock(organization_id="org-1", team_id="team-1")
+
+    @asynccontextmanager
+    async def fake_transaction():
+        yield AsyncMock()
+
     with (
+        patch.object(library_db, "transaction", fake_transaction),
         patch.object(prisma.models.LibraryFolder, "prisma", return_value=client),
         patch.object(
             library_db,
